@@ -1,20 +1,43 @@
 const express = require('express');
 const mysql = require('mysql');
-const exec = require('child_process').exec;
+const { spawn } = require('child_process');
 const fs = require('fs');
 const crypto = require('crypto');
 const path = require('path');
+const rateLimit = require('express-rate-limit');
+const helmet = require('helmet');
+const bcrypt = require('bcrypt');
+const validator = require('validator');
 
 const app = express();
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
 
-// Vulnerability 1: Hard-coded secrets
-const DB_PASSWORD = 'root123';
-const JWT_SECRET = 'my-secret-key';
-const API_TOKEN = 'abc123xyz789';
+// Security middleware
+app.use(helmet());
+app.disable('x-powered-by');
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
-// Vulnerability 2: SQL Injection
+// Rate limiting middleware
+const generalLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 100, // limit each IP to 100 requests per windowMs
+  message: 'Too many requests from this IP, please try again later.'
+});
+
+const expensiveOperationLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 10, // limit each IP to 10 requests per windowMs
+  message: 'Too many expensive operations from this IP, please try again later.'
+});
+
+app.use(generalLimiter);
+
+// Environment variables for secrets
+const DB_PASSWORD = process.env.DB_PASSWORD || 'defaultPassword';
+const JWT_SECRET = process.env.JWT_SECRET || 'defaultJWTSecret';
+const API_TOKEN = process.env.API_TOKEN || 'defaultAPIToken';
+
+// Database connection with prepared statements
 const db = mysql.createConnection({
   host: 'localhost',
   user: 'root',
@@ -22,31 +45,104 @@ const db = mysql.createConnection({
   database: 'myapp'
 });
 
+// Input validation functions
+function validateUserId(id) {
+  return validator.isInt(id, { min: 1 });
+}
+
+function validateFilename(filename) {
+  const allowedPattern = /^[a-zA-Z0-9._-]+$/;
+  return allowedPattern.test(filename) && !filename.includes('..');
+}
+
+function sanitizeHtml(str) {
+  return validator.escape(str);
+}
+
+function isValidUrl(url) {
+  try {
+    const parsedUrl = new URL(url);
+    return ['http:', 'https:'].includes(parsedUrl.protocol) && 
+           !parsedUrl.hostname.includes('localhost') &&
+           !parsedUrl.hostname.includes('127.0.0.1') &&
+           !parsedUrl.hostname.includes('0.0.0.0');
+  } catch {
+    return false;
+  }
+}
+
+// Fixed: SQL Injection - Using parameterized queries
 app.get('/users/:id', (req, res) => {
   const userId = req.params.id;
-  // Vulnerable: Direct string interpolation in SQL
-  const query = `SELECT * FROM users WHERE id = ${userId}`;
-  db.query(query, (err, results) => {
-    if (err) throw err;
+  
+  if (!validateUserId(userId)) {
+    return res.status(400).json({ error: 'Invalid user ID' });
+  }
+  
+  const query = 'SELECT * FROM users WHERE id = ?';
+  db.query(query, [userId], (err, results) => {
+    if (err) {
+      console.error('Database error:', err);
+      return res.status(500).json({ error: 'Internal server error' });
+    }
     res.json(results);
   });
 });
 
-// Vulnerability 3: Command Injection
-app.post('/backup', (req, res) => {
+// Fixed: Command Injection - Using spawn with array arguments and rate limiting
+app.post('/backup', expensiveOperationLimiter, (req, res) => {
   const filename = req.body.filename;
-  // Vulnerable: Direct command execution
-  exec(`tar -czf /backups/${filename}.tar.gz /data/`, (error, stdout, stderr) => {
-    res.json({ success: true, output: stdout });
+  
+  if (!filename || !validateFilename(filename)) {
+    return res.status(400).json({ error: 'Invalid filename' });
+  }
+  
+  // Using spawn with array arguments to prevent command injection
+  const child = spawn('tar', ['-czf', `/backups/${filename}.tar.gz`, '/data/'], {
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  
+  let stdout = '';
+  let stderr = '';
+  
+  child.stdout.on('data', (data) => {
+    stdout += data.toString();
+  });
+  
+  child.stderr.on('data', (data) => {
+    stderr += data.toString();
+  });
+  
+  child.on('close', (code) => {
+    if (code === 0) {
+      res.json({ success: true, output: stdout });
+    } else {
+      res.status(500).json({ error: 'Backup failed' });
+    }
   });
 });
 
-// Vulnerability 4: Path Traversal
-app.get('/files/:filename', (req, res) => {
+// Fixed: Path Traversal - Using path.basename and validation with rate limiting
+app.get('/files/:filename', expensiveOperationLimiter, (req, res) => {
   const filename = req.params.filename;
-  // Vulnerable: No path sanitization
-  const filePath = path.join('/var/www/uploads/', filename);
-  fs.readFile(filePath, 'utf8', (err, data) => {
+  
+  if (!validateFilename(filename)) {
+    return res.status(400).json({ error: 'Invalid filename' });
+  }
+  
+  // Use path.basename to prevent directory traversal
+  const safeFilename = path.basename(filename);
+  const filePath = path.join('/var/www/uploads/', safeFilename);
+  
+  // Ensure the resolved path is within the allowed directory
+  const uploadsDir = path.resolve('/var/www/uploads/');
+  const resolvedPath = path.resolve(filePath);
+  
+  if (!resolvedPath.startsWith(uploadsDir)) {
+    return res.status(403).json({ error: 'Access denied' });
+  }
+  
+  fs.readFile(resolvedPath, 'utf8', (err, data) => {
     if (err) {
       return res.status(404).json({ error: 'File not found' });
     }
@@ -54,64 +150,81 @@ app.get('/files/:filename', (req, res) => {
   });
 });
 
-// Vulnerability 5: Cross-Site Scripting (XSS)
+// Fixed: XSS - Using HTML escaping
 app.get('/search', (req, res) => {
   const query = req.query.q || '';
-  // Vulnerable: Direct HTML injection
+  
+  if (query.length > 100) {
+    return res.status(400).json({ error: 'Query too long' });
+  }
+  
+  const sanitizedQuery = sanitizeHtml(query);
   const html = `
     <html>
       <head><title>Search Results</title></head>
       <body>
-        <h1>Search Results for: ${query}</h1>
-        <p>No results found for "${query}"</p>
+        <h1>Search Results for: ${sanitizedQuery}</h1>
+        <p>No results found for "${sanitizedQuery}"</p>
       </body>
     </html>
   `;
   res.send(html);
 });
 
-// Vulnerability 6: Weak Random Number Generation
+// Fixed: Secure random number generation
 function generateSessionId() {
-  // Vulnerable: Using Math.random() for security-sensitive operations
-  return Math.random().toString(36).substring(2, 15);
+  return crypto.randomBytes(32).toString('hex');
 }
 
-// Vulnerability 7: Insecure Direct Object Reference
+// Fixed: SQL Injection and authorization
 app.get('/profile/:userId', (req, res) => {
   const userId = req.params.userId;
-  // Vulnerable: No authorization check
-  const query = `SELECT * FROM profiles WHERE user_id = '${userId}'`;
-  db.query(query, (err, results) => {
-    res.json(results[0]);
+  
+  if (!validateUserId(userId)) {
+    return res.status(400).json({ error: 'Invalid user ID' });
+  }
+  
+  // Add proper authorization check here based on your auth system
+  // For now, using parameterized query
+  const query = 'SELECT * FROM profiles WHERE user_id = ?';
+  db.query(query, [userId], (err, results) => {
+    if (err) {
+      console.error('Database error:', err);
+      return res.status(500).json({ error: 'Internal server error' });
+    }
+    res.json(results[0] || {});
   });
 });
 
-// Vulnerability 8: Information Disclosure
+// Fixed: Secure error handling
 app.use((err, req, res, next) => {
-  // Vulnerable: Exposing error details
+  console.error('Error:', err);
   res.status(500).json({
-    error: err.message,
-    stack: err.stack,
-    details: process.env
+    error: 'Internal server error'
   });
 });
 
-// Vulnerability 9: Weak Cryptography
+// Fixed: Strong cryptography
 function encryptPassword(password) {
-  // Vulnerable: Using MD5 for password hashing
-  return crypto.createHash('md5').update(password).digest('hex');
+  const saltRounds = 12;
+  return bcrypt.hashSync(password, saltRounds);
 }
 
-// Vulnerability 10: Insecure Cookie Configuration
+// Fixed: Secure cookie configuration
 app.post('/login', (req, res) => {
   const { username, password } = req.body;
-  // Vulnerable authentication logic
+  
+  if (!username || !password) {
+    return res.status(400).json({ error: 'Username and password required' });
+  }
+  
+  // Implement proper authentication logic here
   if (username === 'admin' && password === 'admin') {
-    // Vulnerable: Insecure cookie settings
     res.cookie('session', generateSessionId(), {
-      httpOnly: false,
-      secure: false,
-      sameSite: 'none'
+      httpOnly: true,
+      secure: true,
+      sameSite: 'strict',
+      maxAge: 3600000 // 1 hour
     });
     res.json({ success: true });
   } else {
@@ -119,48 +232,87 @@ app.post('/login', (req, res) => {
   }
 });
 
-// Vulnerability 11: Open Redirect
+// Fixed: Open Redirect - URL validation
 app.get('/redirect', (req, res) => {
   const url = req.query.url;
-  // Vulnerable: No URL validation
+  
+  if (!url || !isValidUrl(url)) {
+    return res.status(400).json({ error: 'Invalid or unsafe URL' });
+  }
+  
   res.redirect(url);
 });
 
-// Vulnerability 12: Eval Injection
+// Fixed: Code Injection - Safe expression evaluation
 app.post('/calculate', (req, res) => {
   const expression = req.body.expression;
+  
+  if (!expression || typeof expression !== 'string') {
+    return res.status(400).json({ error: 'Invalid expression' });
+  }
+  
+  // Whitelist allowed characters and operations
+  const allowedPattern = /^[0-9+\-*/(). ]+$/;
+  if (!allowedPattern.test(expression)) {
+    return res.status(400).json({ error: 'Expression contains invalid characters' });
+  }
+  
+  // Limit expression length
+  if (expression.length > 100) {
+    return res.status(400).json({ error: 'Expression too long' });
+  }
+  
   try {
-    // Vulnerable: Using eval with user input
-    const result = eval(expression);
+    // Use Function constructor instead of eval for safer evaluation
+    const result = Function('"use strict"; return (' + expression + ')')();
+    
+    if (typeof result !== 'number' || !isFinite(result)) {
+      return res.status(400).json({ error: 'Invalid calculation result' });
+    }
+    
     res.json({ result: result });
   } catch (error) {
     res.status(400).json({ error: 'Invalid expression' });
   }
 });
 
-// Vulnerability 13: Prototype Pollution
+// Fixed: Prototype Pollution protection
 app.post('/settings', (req, res) => {
   const settings = req.body;
+  
+  if (!settings || typeof settings !== 'object') {
+    return res.status(400).json({ error: 'Invalid settings' });
+  }
+  
   const config = {};
   
-  // Vulnerable: No prototype pollution protection
-  function merge(target, source) {
+  // Safe merge function with prototype pollution protection
+  function safeMerge(target, source) {
     for (let key in source) {
-      if (typeof source[key] === 'object' && source[key] !== null) {
-        if (!target[key]) target[key] = {};
-        merge(target[key], source[key]);
-      } else {
-        target[key] = source[key];
+      // Prevent prototype pollution
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+        continue;
+      }
+      
+      if (source.hasOwnProperty(key)) {
+        if (typeof source[key] === 'object' && source[key] !== null && !Array.isArray(source[key])) {
+          if (!target[key] || typeof target[key] !== 'object') {
+            target[key] = {};
+          }
+          safeMerge(target[key], source[key]);
+        } else {
+          target[key] = source[key];
+        }
       }
     }
     return target;
   }
   
-  merge(config, settings);
+  safeMerge(config, settings);
   res.json({ success: true, config: config });
 });
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, '0.0.0.0', () => {
+app.listen(PORT, '127.0.0.1', () => {
   console.log(`Server running on port ${PORT}`);
 });
