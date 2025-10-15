@@ -126,15 +126,43 @@ app.get('/redirect', (req, res) => {
   res.redirect(url);
 });
 
-// Vulnerability 12: Eval Injection
+// Vulnerability 12: Eval Injection - FIXED
 app.post('/calculate', (req, res) => {
   const expression = req.body.expression;
   try {
-    // Vulnerable: Using eval with user input
-    const result = eval(expression);
-    res.json({ result: result });
+    // Security Fix: Input validation and sanitization
+    // 1. Validate input exists and is a string
+    if (!expression || typeof expression !== 'string') {
+      return res.status(400).json({ error: 'Invalid expression: must be a non-empty string' });
+    }
+
+    // 2. Check expression length to prevent DoS
+    if (expression.length > 100) {
+      return res.status(400).json({ error: 'Expression too long (max 100 characters)' });
+    }
+
+    // 3. Whitelist allowed characters for mathematical expressions
+    const allowedPattern = /^[0-9+\-*/().\s]+$/;
+    if (!allowedPattern.test(expression)) {
+      return res.status(400).json({ error: 'Invalid characters in expression. Only numbers and operators (+, -, *, /, parentheses) are allowed' });
+    }
+
+    // 4. Additional validation: prevent prototype pollution attempts
+    if (expression.includes('__proto__') || expression.includes('constructor') || expression.includes('prototype')) {
+      return res.status(400).json({ error: 'Invalid expression: restricted keywords detected' });
+    }
+
+    // 5. Use Function constructor instead of eval (safer but still sandboxed)
+    const safeEval = new Function('return (' + expression + ')')();
+
+    // 6. Validate result is a number
+    if (typeof safeEval !== 'number' || !isFinite(safeEval)) {
+      return res.status(400).json({ error: 'Expression must evaluate to a valid number' });
+    }
+
+    res.json({ result: safeEval });
   } catch (error) {
-    res.status(400).json({ error: 'Invalid expression' });
+    res.status(400).json({ error: 'Invalid mathematical expression' });
   }
 });
 
