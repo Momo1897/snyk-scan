@@ -126,17 +126,41 @@ app.get('/redirect', (req, res) => {
   res.redirect(url);
 });
 
-// Vulnerability 12: Eval Injection
-app.post('/calculate', (req, res) => {
-  const expression = req.body.expression;
-  try {
-    // Vulnerable: Using eval with user input
-    const result = eval(expression);
-    res.json({ result: result });
-  } catch (error) {
-    res.status(400).json({ error: 'Invalid expression' });
-  }
-});
+129: // Fixed: Safe mathematical expression evaluation
+130: app.post('/calculate', (req, res) => {
+131:   const expression = req.body.expression;
+132:   
+133:   // Input validation
+134:   if (!expression || typeof expression !== 'string') {
+135:     return res.status(400).json({ error: 'Invalid expression format' });
+136:   }
+137:   
+138:   // Whitelist allowed characters (numbers, operators, parentheses, decimal points, spaces)
+139:   const allowedPattern = /^[0-9+\-*/().\s]+$/;
+140:   if (!allowedPattern.test(expression)) {
+141:     return res.status(400).json({ error: 'Expression contains invalid characters' });
+142:   }
+143:   
+144:   // Additional validation to prevent function calls or property access
+145:   if (expression.includes('__') || expression.includes('constructor') || expression.includes('prototype')) {
+146:     return res.status(400).json({ error: 'Invalid expression' });
+147:   }
+148:   
+149:   try {
+150:     // Use Function constructor with restricted scope instead of eval
+151:     const safeEval = new Function('return (' + expression + ')');
+152:     const result = safeEval();
+153:     
+154:     // Validate result is a number
+155:     if (typeof result !== 'number' || !isFinite(result)) {
+156:       return res.status(400).json({ error: 'Invalid calculation result' });
+157:     }
+158:     
+159:     res.json({ result: result });
+160:   } catch (error) {
+161:     res.status(400).json({ error: 'Invalid expression' });
+162:   }
+163: });
 
 // Vulnerability 13: Prototype Pollution
 app.post('/settings', (req, res) => {
