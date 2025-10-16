@@ -72,17 +72,22 @@ def get_file():
     with open(f'/var/www/files/{filename}', 'r') as f:
         return f.read()
 
-# Vulnerability 9: Weak Cryptography
-def encrypt_data(data):
-    from Crypto.Cipher import DES
-    # Vulnerable: Using deprecated DES encryption
-    key = b'12345678'  # Weak key
-    cipher = DES.new(key, DES.MODE_ECB)
-    return cipher.encrypt(data.ljust(8)[:8].encode())
-
-# Vulnerability 10: Unvalidated Redirects
-@app.route('/redirect')
-def redirect_user():
+ 75: # Fixed: Secure Cryptography
+ 76: def encrypt_data(data):
+ 77:     from cryptography.fernet import Fernet
+ 78:     import os
+ 79:     import base64
+ 80:     # Generate secure key or use existing one
+ 81:     key = base64.urlsafe_b64encode(os.urandom(32))
+ 82:     cipher = Fernet(key)
+ 83:     # Validate input data
+ 84:     if not isinstance(data, str) or len(data) > 1000:
+ 85:         raise ValueError("Invalid input data")
+ 86:     return cipher.encrypt(data.encode('utf-8')), key
+ 87: 
+ 88: # Vulnerability 10: Unvalidated Redirects
+ 89: @app.route('/redirect')
+ 90: def redirect_user():
     url = request.args.get('url')
     # Vulnerable: No URL validation
     return f'<script>window.location="{url}";</script>'
